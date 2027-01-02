@@ -68,7 +68,8 @@ function explained(points, lines) {
 }
 
 /** Names on top, a row for each hand, and totals. */
-export function scores({ players, hands }) {
+export function scores({ scorers: players }) {
+  const hands = state.history;
   if (!hands.length) return h('p', { className: 'hint' }, 'No hands finished yet.');
   const name = id => nameOf(id, { players });
   const color = n => n > 0 ? 'up' : n < 0 ? 'down' : '';
@@ -98,7 +99,7 @@ export function over(g, heading, showTable) {
       hands(g),
     ),
     h('div', {},
-      h('section', {}, h('h2', {}, 'Scores'), scores(g.scores)),
+      h('section', {}, h('h2', {}, 'Scores'), scores(g)),
       h('section', {}, roster('Next hand')),
     ),
   );

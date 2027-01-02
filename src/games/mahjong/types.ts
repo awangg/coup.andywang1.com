@@ -51,6 +51,13 @@ export interface Result {
   payments: Payment[]; // one per loser
 }
 
+/** How one hand ended. The server sends a list of these separately from the view, as the game's history. */
+export interface Score {
+  dealer: string;
+  result?: Result;
+  points: Record<string, number>; // for only who played it
+}
+
 export type Move =
   | { type: 'pickDie'; die: 0 | 1 } // index into dice
   | { type: 'discard'; tile: Tile }
@@ -102,8 +109,5 @@ export interface View {
   phase: ViewPhase;
   events: Event[];
   moves: number; // goes up with every move, so events are only shown once
-  scores: {
-    players: { id: string; name: string }[]; // everyone who has played, even if they left
-    hands: { dealer: string; result?: Result; points: Record<string, number> }[]; // points for only who played it
-  };
+  scorers: { id: string; name: string }[]; // everyone who has played, even if they left
 }

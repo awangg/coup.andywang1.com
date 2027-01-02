@@ -11,6 +11,7 @@ let port: number;
 const open: WebSocket[] = [];
 
 before(async () => {
+  process.env.TRUST_PROXY = '1'; // so tests can come from different addresses
   server.listen(0);
   await once(server, 'listening');
   port = (server.address() as AddressInfo).port;
@@ -25,8 +26,8 @@ afterEach(async () => {
 });
 after(() => server.close());
 
-async function connect() {
-  const socket = new WebSocket(`ws://localhost:${port}`);
+async function connect(address = '10.0.0.1') {
+  const socket = new WebSocket(`ws://localhost:${port}`, { headers: { 'X-Forwarded-For': address } });
   open.push(socket);
   const inbox: any[] = [];
   let wake = () => {};
@@ -363,19 +364,140 @@ test('another player hosts while the host is offline', async () => {
 
 test('only three rooms can be open at once', async () => {
   const { code } = await lobby('Ann');
-  await lobby('Bo');
-  const { clients: [cy] } = await lobby('Cy');
+  const { clients: [bo] } = await lobby('Bo');
+  const extra = await connect();
+  extra.send({ type: 'create', name: 'Cy' });
+  assert.match((await extra.until('error')).message, /too many rooms/); // leaving the last for someone else
+  const cy = await connect('10.0.0.2');
+  cy.send({ type: 'create', name: 'Cy' });
+  await cy.until('joined');
 
-  const guest = await connect();
+  const guest = await connect('10.0.0.3');
   guest.send({ type: 'create', name: 'Dee' });
   assert.match((await guest.until('error')).message, /in use/);
   guest.send({ type: 'join', code, name: 'Dee' });
   await guest.until('joined');
 
-  cy.send({ type: 'leave' });
-  await cy.until('left');
-  cy.send({ type: 'create', name: 'Cy' });
-  await cy.until('joined');
+  bo.send({ type: 'leave' });
+  await bo.until('left');
+  bo.send({ type: 'create', name: 'Bo' });
+  await bo.until('joined');
+});
+
+test('room codes cannot be found by trying them all', async () => {
+  const { code, clients: [ann] } = await lobby('Ann');
+  const guesser = await connect('10.1.0.1');
+  for (let i = 0; i < 20; i++) {
+    guesser.send({ type: 'join', code: 'AAAA', name: 'Bo' });
+    assert.match((await guesser.until('error')).message, /not found/);
+  }
+  guesser.send({ type: 'join', code, name: 'Bo' });
+  assert.match((await guesser.until('error')).message, /Too many wrong codes/);
+  const again = await connect('10.1.0.1');
+  again.send({ type: 'join', code, name: 'Bo' });
+  assert.match((await again.until('error')).message, /Too many wrong codes/);
+
+  // Rejoining doesn't tell either, and still works for someone at the same address.
+  again.send({ type: 'rejoin', code, token: 'wrong' });
+  const real = (await again.until('error')).message;
+  again.send({ type: 'rejoin', code: 'AAAA', token: 'wrong' });
+  assert.equal((await again.until('error')).message, real);
+  again.send({ type: 'rejoin', code, token: ann.token });
+  await again.until('joined');
+
+  const other = await connect('10.1.0.2');
+  other.send({ type: 'join', code, name: 'Bo' });
+  await other.until('joined');
+});
+
+test('a socket that sends too much is dropped', async () => {
+  for (const flood of [(s: WebSocket) => s.send('""'), (s: WebSocket) => s.ping()]) {
+    const { socket } = await connect();
+    const closed = once(socket, 'close');
+    for (let i = 0; i < 200; i++) flood(socket);
+    await closed;
+  }
+});
+
+test('a socket that stops reading is dropped', async () => {
+  games.huge = { ...tally, view: (s: Tally, id: string) => ({ text: 'x'.repeat(id === s.everyone[1] ? 1_000_000 : 0) }) } as Game;
+  const { clients: [ann, bo] } = await newRoom('Ann', 'Bo');
+  ann.send({ type: 'pick', game: 'huge' });
+  ann.send({ type: 'start' });
+  await bo.until('state', m => m.game);
+  bo.socket.pause();
+  for (let i = 0; i < 16; i++) {
+    ann.send({ type: 'move', move: { phase: 'turn' } });
+    await ann.until('state');
+  }
+  ann.send({ type: 'move', move: { phase: 'over' } });
+  await ann.until('state', m => m.players.some((p: any) => !p.online));
+  bo.socket.terminate();
+});
+
+test('one address can only open so many sockets', async () => {
+  for (let i = 0; i < 50; i++) await connect('10.2.0.1');
+  await assert.rejects(connect('10.2.0.1'), /429/);
+  await connect('10.2.0.2');
+  open.splice(open.findIndex(s => s.readyState === WebSocket.CLOSED), 1);
+});
+
+test('other sites cannot open sockets', async () => {
+  const from = async (origin: string, headers = {}) => {
+    const socket = new WebSocket(`ws://localhost:${port}`, { origin, headers });
+    await once(socket, 'open');
+    socket.terminate();
+  };
+  await from(`http://localhost:${port}`);
+  await from('https://games.example', { 'X-Forwarded-Host': 'games.example' });
+  await assert.rejects(from('https://evil.example'), /403/);
+  await assert.rejects(from('null'), /403/);
+  process.env.SITE_HOST = 'games.example';
+  try {
+    await from('https://games.example');
+  } finally {
+    delete process.env.SITE_HOST;
+  }
+});
+
+test('a bug in a game ends that game, not the server', async () => {
+  const log = mock.method(console, 'error', () => {});
+  mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  try {
+    games.broken = { ...tally, timeOut: () => { throw new Error('Oops'); } } as Game;
+    const { clients: [ann, bo] } = await newRoom('Ann', 'Bo');
+    ann.send({ type: 'pick', game: 'broken' });
+    ann.send({ type: 'start' });
+    await bo.until('state', m => m.game);
+    mock.timers.tick(60_000);
+    const state = await bo.until('state');
+    assert.deepEqual([state.gameId, state.game, state.clock, state.players.length], ['broken', undefined, undefined, 2]);
+    assert.equal(log.mock.callCount(), 1);
+    ann.send({ type: 'start' });
+    await bo.until('state', m => m.game);
+  } finally {
+    mock.timers.reset();
+    log.mock.restore();
+  }
+});
+
+test('history is only sent when it changes, or to someone who just arrived', async () => {
+  games.chronicle = { ...tally, history: (s: Tally) => s.everyone } as Game;
+  const { code, clients: [ann, bo] } = await newRoom('Ann', 'Bo');
+  ann.send({ type: 'pick', game: 'chronicle' });
+  ann.send({ type: 'start' });
+  assert.equal((await bo.until('state', m => m.game)).history.length, 2);
+  ann.send({ type: 'move', move: { phase: 'claims' } });
+  assert.ok(!('history' in await bo.until('state')));
+
+  const back = await connect();
+  back.send({ type: 'rejoin', code, token: bo.token });
+  assert.equal((await back.until('state')).history.length, 2);
+  await ann.until('state', m => m.game?.phase === 'claims');
+  ann.send({ type: 'move', move: { phase: 'over' } });
+  ann.send({ type: 'start' });
+  const next = await ann.until('state', m => m.game.round === 2);
+  assert.equal(next.history.length, 2);
 });
 
 test('bad requests get an error and change nothing', async () => {
@@ -399,6 +521,18 @@ test('bad requests get an error and change nothing', async () => {
     guest.send(message);
     assert.match((await guest.until('error')).message, error);
   }
+});
+
+test('browsers only download files again once they change', async () => {
+  const first = await fetch(`http://localhost:${port}/`);
+  assert.match(first.headers.get('content-security-policy')!, /frame-ancestors 'none'/);
+  assert.equal(first.headers.get('x-content-type-options'), 'nosniff');
+  const etag = first.headers.get('etag')!;
+  const ask = (tag: string) => fetch(`http://localhost:${port}/`, { headers: { 'If-None-Match': tag } });
+  assert.equal((await ask(etag)).status, 304);
+  assert.equal((await ask(`W/${etag}`)).status, 304); // proxies that compress weaken it
+  const changed = await ask('"old"');
+  assert.deepEqual([changed.status, await changed.text()], [200, await first.text()]);
 });
 
 test('files in public/ are served, and nothing outside it', async () => {

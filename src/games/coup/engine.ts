@@ -1,3 +1,5 @@
+import { random as secure } from '../../random.ts';
+
 export const ROLES = ['duke', 'assassin', 'captain', 'ambassador', 'contessa'] as const;
 export type Role = (typeof ROLES)[number];
 export type Action = 'income' | 'foreignAid' | 'coup' | 'tax' | 'assassinate' | 'steal' | 'exchange';
@@ -71,7 +73,7 @@ export const alive = (p: Player) => p.hand.length > 0;
 const find = (s: State, id?: string) => s.players.find(p => p.id === id);
 const others = (s: State, id: string) => s.players.filter(p => alive(p) && p.id !== id).map(p => p.id);
 
-export function newGame(ids: string[], random: Random = Math.random): State {
+export function newGame(ids: string[], random: Random = secure): State {
   check(ids.length >= 2 && ids.length <= 6, 'Coup needs 2-6 players');
   check(new Set(ids).size === ids.length, 'Player ids must be unique');
   const deck = shuffle([...ROLES, ...ROLES, ...ROLES], random);
@@ -80,7 +82,7 @@ export function newGame(ids: string[], random: Random = Math.random): State {
 }
 
 /** Returns the state after a move, leaving the input untouched. Throws if the move is illegal. */
-export function apply(state: State, playerId: string, move: Move, random: Random = Math.random): State {
+export function apply(state: State, playerId: string, move: Move, random: Random = secure): State {
   const s = structuredClone(state);
   const { phase, pending } = s;
   const actor = s.players[s.turn];
@@ -162,7 +164,7 @@ export function apply(state: State, playerId: string, move: Move, random: Random
 }
 
 /** Makes the default choice for whoever the game is waiting on. */
-export function timeOut(state: State, random: Random = Math.random): State {
+export function timeOut(state: State, random: Random = secure): State {
   const { phase, players, turn } = state;
   const pick = (n: number) => Math.floor(random() * n);
   const actor = players[turn];

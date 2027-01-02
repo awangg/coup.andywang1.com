@@ -38,7 +38,7 @@ function update(before, next) {
   const fresh = old && old.moves !== g.moves ? g.events : []; // not when rejoining
   if (!old || !isOver(g) || !isOver(old)) showTable = false;
   if (!old) news = [];
-  sync(meIn(g)?.hand ?? [], JSON.stringify([g.phase.name, g.turn, g.phase.tile, canAnswer(g), g.scores.hands.length]), fresh.some(e => e.type === 'deal'));
+  sync(meIn(g)?.hand ?? [], JSON.stringify([g.phase.name, g.turn, g.phase.tile, canAnswer(g), next.history.length]), fresh.some(e => e.type === 'deal'));
 
   for (const event of fresh) {
     if (event.type === 'discard') {
@@ -275,7 +275,7 @@ function answers(g) {
 }
 
 function showScores() {
-  scoreDialog.replaceChildren(h('h2', {}, 'Scores'), scores(state.game.scores), button('Close', () => scoreDialog.close(), { className: 'primary' }));
+  scoreDialog.replaceChildren(h('h2', {}, 'Scores'), scores(state.game), button('Close', () => scoreDialog.close(), { className: 'primary' }));
   scoreDialog.showModal();
 }
 

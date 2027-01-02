@@ -3,5 +3,9 @@ services:
     build: .
     init: true # so the server stops promptly
     restart: unless-stopped
+    mem_limit: 512m
+    environment:
+      SITE_HOST: ${SITE_HOST:-1312.andywang1.com} # the name people visit, in case a proxy doesn't pass it on
+      TRUST_PROXY: ${TRUST_PROXY:-} # how many reverse proxies are in front, if any
     ports:
       - "${PORT:-3000}:3000"

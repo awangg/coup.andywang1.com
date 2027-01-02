@@ -306,8 +306,10 @@ test('scores carry over, with people who have left', () => {
   const second = newGame(['a', 'b', 'd'], first);
   assert.deepEqual(second.scores.players, ['a', 'b', 'c', 'd']);
   assert.deepEqual(second.scores.hands, first.scores.hands);
-  const view = mahjong.view(second, 'a', id => `name ${id}`) as { scores: { players: object[] } };
-  assert.deepEqual(view.scores.players[2], { id: 'c', name: 'name c' });
+  assert.equal(mahjong.history!(second), mahjong.history!(first)); // the same object, so it isn't sent again
+  assert.equal(mahjong.history!(apply(second, second.players[second.dealer].id, { type: 'pickDie', die: 0 })), mahjong.history!(first));
+  const view = mahjong.view(second, 'a', id => `name ${id}`) as View;
+  assert.deepEqual(view.scorers[2], { id: 'c', name: 'name c' });
 });
 
 test('the clock restarts for each decision, but not for each answer', () => {

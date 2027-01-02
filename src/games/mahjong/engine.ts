@@ -1,6 +1,7 @@
+import { random as secure } from '../../random.ts';
 import { score } from './score.ts';
 import { TILES, isSame, isStraight, kindOf, wildAfter } from './tiles.ts';
-import type { Event, Kind, Meld, Move, Result, Source, Tile, View } from './types.ts';
+import type { Event, Kind, Meld, Move, Result, Score, Source, Tile } from './types.ts';
 
 // The rules are in RULES.md. One State is one hand; the scores carry over from the hand before.
 
@@ -39,7 +40,7 @@ export interface State {
   phase: Phase;
   events: Event[]; // from the last move only
   moves: number;
-  scores: { players: string[]; hands: View['scores']['hands'] };
+  scores: { players: string[]; hands: Score[] }; // never modified, only replaced, so that moves need not copy it
 }
 
 type Random = () => number;
@@ -59,7 +60,7 @@ function shuffle<T>(items: T[], random: Random): T[] {
   return items;
 }
 
-export function newGame(ids: string[], previous?: State, random: Random = Math.random): State {
+export function newGame(ids: string[], previous?: State, random: Random = secure): State {
   check(ids.length >= 3 && ids.length <= 4, 'Mahjong needs 3 or 4 players');
   check(new Set(ids).size === ids.length, 'Player ids must be unique');
   const s: State = {
@@ -77,7 +78,7 @@ export function newGame(ids: string[], previous?: State, random: Random = Math.r
     moves: 0,
     scores: {
       players: [...new Set([...previous?.scores.players ?? [], ...ids])],
-      hands: structuredClone(previous?.scores.hands ?? []),
+      hands: previous?.scores.hands ?? [],
     },
   };
   s.turn = s.dealer;
@@ -149,7 +150,7 @@ export function leave(state: State, playerId: string): State {
 
 // The helpers below modify the copy that next() made.
 
-const next = (state: State): State => ({ ...structuredClone(state), events: [], moves: state.moves + 1 });
+const next = ({ scores, ...rest }: State): State => ({ ...structuredClone(rest), scores, events: [], moves: rest.moves + 1 });
 
 /** Plays for anyone who left, until the game needs someone who is still here. */
 function autoPlay(s: State) {
@@ -350,7 +351,8 @@ function finish(s: State, result?: Result) {
     points[result!.winner] += total;
   }
   if (result) s.events.push({ type: 'hu', player: result.winner });
-  s.scores.hands.push({ dealer: s.players[s.dealer].id, ...(result && { result }), points });
+  const hand = { dealer: s.players[s.dealer].id, ...(result && { result }), points };
+  s.scores = { ...s.scores, hands: [...s.scores.hands, hand] };
   s.drawn = undefined;
   s.phase = { name: 'over', ...(result && { result }) };
 }

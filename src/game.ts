@@ -29,6 +29,11 @@ export interface Game<State = unknown, Move = unknown> {
   decision(state: State): string;
   /** True while the clock should use the claim timer instead of the turn timer. */
   claiming?(state: State): boolean;
-  /** Everything one player may see, and nothing that is secret from them. */
+  /**
+   * What builds up from game to game, which everyone may see. Only sent when it is not the same object as last time,
+   * so it must be a new one whenever it changes, and only then.
+   */
+  history?(state: State): object;
+  /** Everything else one player may see, and nothing that is secret from them. */
   view(state: State, player: string, nameOf: (player: string) => string): object;
 }

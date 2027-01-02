@@ -1,13 +1,20 @@
-import { randomInt, randomUUID } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { createHash, randomInt, randomUUID } from 'node:crypto';
+import { readFile, stat } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { extname } from 'node:path';
 import { WebSocketServer, type WebSocket } from 'ws';
+import { addressOf, isOurs } from './address.ts';
 import type { Game } from './game.ts';
 import { games } from './games/index.ts';
 
 const PING_MS = 30_000;
 const MAX_ROOMS = 3;
+const MAX_ROOMS_EACH = 2; // per address, so nobody can take every room
+const MAX_SOCKETS_EACH = 50; // per address, which a whole household may share
+const MAX_WRONG_CODES = 20; // per address and minute, so codes can't be found by trying them all
+const MESSAGE_BURST = 100; // how many messages a socket can send at once
+const MESSAGES_PER_SECOND = 20; // and how fast it can go on
+const MAX_UNREAD = 1_000_000; // bytes waiting for a socket that isn't reading them
 const IDLE_ROOM_MS = 10 * 60_000; // short, because an abandoned room takes up a place
 const MAX_GONE = 50; // how many players who left a room keeps the names of
 const MAX_SEATS = Math.max(...Object.values(games).map(g => g.maxPlayers)); // until a game is picked
@@ -20,10 +27,12 @@ interface Seat {
   socket?: WebSocket;
   played?: boolean; // since the game was picked, so its state may mention them
   gone?: boolean; // left after playing; kept so the game can still show their name
+  history?: unknown; // the last one sent to this socket
 }
 
 interface Room {
   code: string;
+  creator: string; // their address
   seats: Seat[];
   gameId?: string; // a key of games, once the host has picked one
   state?: unknown; // of the current or last game, so only set if gameId is; change it with setState
@@ -46,12 +55,17 @@ type Message =
 
 const rooms = new Map<string, Room>();
 const seated = new Map<WebSocket, { room: Room; seat: Seat }>();
+const addresses = new WeakMap<WebSocket, string>();
+const wrongCodes = new Map<string, number>(); // by address, in the current minute
 
 function check(ok: unknown, message: string): asserts ok {
   if (!ok) throw new Error(message);
 }
 
-const send = (socket: WebSocket | undefined, message: object) => socket?.send(JSON.stringify(message));
+function send(socket: WebSocket | undefined, message: object) {
+  if (socket && socket.bufferedAmount > MAX_UNREAD) socket.terminate();
+  else socket?.send(JSON.stringify(message));
+}
 const active = (room: Room) => room.seats.filter(s => !s.gone);
 const gameOf = (room: Room): Game | undefined => room.gameId === undefined ? undefined : games[room.gameId];
 const playing = (room: Room) => room.state !== undefined && !gameOf(room)!.isOver(room.state);
@@ -68,16 +82,34 @@ function setState(room: Room, state: unknown) {
   const seconds = game.claiming?.(state) ? room.claimTimer : room.turnTimer;
   if (!seconds || !playing(room)) return;
   const total = seconds * 1000;
-  const timeout = setTimeout(() => {
+  const timeout = setTimeout(() => guard(room, () => {
     setState(room, game.timeOut(room.state));
     broadcast(room);
-  }, total).unref();
+  }), total).unref();
   room.clock = { total, endsAt: Date.now() + total, timeout };
 }
 
 function stopClock(room: Room) {
   clearTimeout(room.clock?.timeout);
   room.clock = undefined;
+}
+
+/** Runs something no player asked for. If a bug in the game makes it fail, only that game ends, not the whole server. */
+function guard(room: Room, run: () => void) {
+  try {
+    run();
+  } catch (error) {
+    console.error(`${room.gameId} failed:`, error);
+    backToLobby(room);
+    broadcast(room);
+  }
+}
+
+function backToLobby(room: Room) {
+  stopClock(room);
+  room.state = undefined;
+  room.seats = active(room);
+  for (const s of room.seats) s.played = false;
 }
 
 function deleteRoom(room: Room) {
@@ -109,11 +141,16 @@ function view(room: Room, seat: Seat) {
 }
 
 function broadcast(room: Room) {
-  for (const seat of active(room)) send(seat.socket, view(room, seat));
+  const history = room.state === undefined ? undefined : gameOf(room)!.history?.(room.state);
+  for (const seat of active(room)) {
+    send(seat.socket, { ...view(room, seat), ...(history !== seat.history && { history }) });
+    seat.history = history;
+  }
 }
 
 function sit(socket: WebSocket, room: Room, seat: Seat) {
   seat.socket = socket;
+  seat.history = undefined;
   seated.set(socket, { room, seat });
   send(socket, { type: 'joined', code: room.code, token: seat.token });
   broadcast(room);
@@ -150,25 +187,30 @@ function newCode(): string {
   return rooms.has(code) ? newCode() : code;
 }
 
-function findRoom(code: unknown): Room {
-  const room = rooms.get(String(code).trim().toUpperCase());
-  check(room, 'Room not found');
-  return room;
-}
+const findRoom = (code: unknown) => rooms.get(String(code).trim().toUpperCase());
 
 function handle(socket: WebSocket, message: Message) {
   const here = seated.get(socket);
 
   if (!here) {
+    const address = addresses.get(socket)!;
     switch (message.type) {
       case 'create':
         check(rooms.size < MAX_ROOMS, 'Every room is in use. Try again later');
-        return addSeat(socket, { code: newCode(), seats: [] }, message.name);
-      case 'join':
-        return addSeat(socket, findRoom(message.code), message.name);
-      case 'rejoin': {
+        check([...rooms.values()].filter(r => r.creator === address).length < MAX_ROOMS_EACH, 'You have too many rooms open. Close one first');
+        return addSeat(socket, { code: newCode(), creator: address, seats: [] }, message.name);
+      case 'join': {
+        const wrong = wrongCodes.get(address) ?? 0;
+        check(wrong < MAX_WRONG_CODES, 'Too many wrong codes. Try again in a minute');
         const room = findRoom(message.code);
-        const seat = active(room).find(s => s.token === message.token);
+        if (!room) wrongCodes.set(address, wrong + 1);
+        check(room, 'Room not found');
+        return addSeat(socket, room, message.name);
+      }
+      case 'rejoin': {
+        // Not limited, since a refusal makes the browser forget its seat. So it must not tell whether the room exists.
+        const room = findRoom(message.code);
+        const seat = room && active(room).find(s => s.token === message.token);
         check(seat, 'You are no longer in that room');
         if (seat.socket) {
           seated.delete(seat.socket);
@@ -193,9 +235,7 @@ function handle(socket: WebSocket, message: Message) {
       room.gameId = id ?? undefined;
       room.turnTimer = gameOf(room)?.turnTimer.default;
       room.claimTimer = gameOf(room)?.claimTimer?.default;
-      room.state = undefined; // back to the lobby, if a game just ended
-      room.seats = active(room);
-      for (const s of room.seats) s.played = false;
+      backToLobby(room); // if a game just ended
       return broadcast(room);
     }
     case 'start':
@@ -239,6 +279,25 @@ const TYPES: Record<string, string> = {
   '.jpg': 'image/jpeg',
 };
 
+interface File { body: Buffer; etag: string }
+const files = new Map<string, { version: string; file: Promise<File> }>(); // everything served so far, so that slow downloads share one copy
+
+/** Reads a file in public/, unless it is unchanged since last time. */
+async function load(name: string): Promise<File> {
+  const url = new URL(`../public/${name}`, import.meta.url);
+  const { mtimeMs, size } = await stat(url);
+  const version = `${mtimeMs} ${size}`;
+  const known = files.get(name);
+  if (known?.version === version) return known.file;
+  const file = readFile(url).then(body => ({ body, etag: `"${createHash('sha256').update(body).digest('base64url')}"` }));
+  files.set(name, { version, file }); // before it is read, so that requests at the same time share it too
+  file.catch(() => files.delete(name));
+  return file;
+}
+
+// Only our own scripts, styles, images and sockets, and no showing the site inside another.
+const PAGE_POLICY = "default-src 'self'; base-uri 'none'; object-src 'none'; form-action 'self'; frame-ancestors 'none'";
+
 export const server = createServer(async (req, res) => {
   const path = req.url!.split('?')[0];
   const file = path === '/' ? 'index.html' : path.slice(1);
@@ -246,20 +305,55 @@ export const server = createServer(async (req, res) => {
   try {
     // Only plain file and folder names, and folder names have no dots, so path traversal is impossible.
     check(type && /^([\w-]+\/)*[\w-]+\.\w+$/.test(file), 'Not found');
-    const body = await readFile(new URL(`../public/${file}`, import.meta.url));
-    res.writeHead(200, { 'Content-Type': type, 'Cache-Control': 'no-cache' }).end(body);
+    const { body, etag } = await load(file);
+    res.setHeader('Cache-Control', 'no-cache'); // browsers keep a copy, but ask whether it has changed
+    res.setHeader('ETag', etag);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    if (type.startsWith('text/html')) res.setHeader('Content-Security-Policy', PAGE_POLICY);
+    if (req.headers['if-none-match']?.includes(etag)) res.writeHead(304).end();
+    else res.writeHead(200, { 'Content-Type': type, 'Content-Length': body.length }).end(body);
   } catch {
     res.writeHead(404).end('Not found');
   }
 });
 
-const sockets = new WebSocketServer({ server, maxPayload: 4096 });
+const sockets = new WebSocketServer({
+  server,
+  maxPayload: 4096,
+  verifyClient: ({ req }, done) => {
+    if (!isOurs(req)) return done(false, 403);
+    const address = addressOf(req);
+    done([...sockets.clients].filter(s => addresses.get(s) === address).length < MAX_SOCKETS_EACH, 429);
+  },
+});
 const unanswered = new WeakSet<WebSocket>();
 
-sockets.on('connection', socket => {
+/** Returns a function that takes one message from a socket's allowance, and is false once it has run out. */
+function allowance() {
+  let left = MESSAGE_BURST;
+  let since = performance.now();
+  return () => {
+    const now = performance.now();
+    left = Math.min(MESSAGE_BURST, left + (now - since) / 1000 * MESSAGES_PER_SECOND);
+    since = now;
+    return left >= 1 && !!left--;
+  };
+}
+
+let warned = false;
+
+sockets.on('connection', (socket, req) => {
+  addresses.set(socket, addressOf(req));
+  if (req.headers['x-forwarded-for'] && !process.env.TRUST_PROXY && !warned) {
+    warned = true;
+    console.warn('This seems to be behind a proxy. Set TRUST_PROXY, or everyone shares the limits that are per person');
+  }
+  const allowed = allowance();
+  socket.on('ping', () => { if (!allowed()) socket.terminate(); }); // ws answers these, so they count too
   socket.on('error', () => {}); // 'close' always follows
   socket.on('pong', () => unanswered.delete(socket));
   socket.on('message', data => {
+    if (!allowed()) return socket.terminate();
     try {
       handle(socket, JSON.parse(data.toString()));
     } catch (error) {
@@ -271,7 +365,7 @@ sockets.on('connection', socket => {
     if (!here) return;
     seated.delete(socket);
     here.seat.socket = undefined;
-    broadcast(here.room);
+    guard(here.room, () => broadcast(here.room));
   });
 });
 
@@ -289,6 +383,8 @@ setInterval(() => {
     else if (Date.now() - (room.idleSince ??= Date.now()) > IDLE_ROOM_MS) deleteRoom(room);
   }
 }, PING_MS).unref();
+
+setInterval(() => wrongCodes.clear(), 60_000).unref();
 
 if (import.meta.main) {
   const port = Number(process.env.PORT ?? 3000);

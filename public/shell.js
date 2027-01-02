@@ -16,6 +16,7 @@
 //   table(game)               the elements to draw during and after a game
 //   help()                    the elements of the rules
 // Here `game` is the server's view of the game, state.game. Its players must each have an id and a name.
+// state.history is what the game keeps from one game to the next, if it keeps anything.
 
 const $ = id => document.getElementById(id);
 const app = $('app');
@@ -150,6 +151,7 @@ export const playerColor = id => `player-${state.game.players.findIndex(p => p.i
 const inGame = () => state.game && !game.isOver(state.game);
 
 function update(next) {
+  if (next.game && !('history' in next)) next.history = state?.history; // only sent when it changes
   let before = state;
   if (before && (before.gameId !== next.gameId || (before.game && !next.game))) { // not the same game any more
     game?.reset();
